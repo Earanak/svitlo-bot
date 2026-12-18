@@ -1,12 +1,11 @@
-// Svitlo Worker v1.1 | wakes the GitHub bot every 10 min and on Telegram messages
+// Svitlo Worker v1.2 | wakes the GitHub bot every 10 min and on Telegram messages
 const REPO = "Earanak/svitlo-bot";
 const WORKFLOW = "svitlo.yml";
-const CHAT_ID = 741998828;
 
-let lastWake = 0;
+const lastWake = {};
 let lastUpdate = 0;
 
-async function dispatch(env, reply, wait) {
+async function dispatch(env, reply, wait, chat, name) {
   const r = await fetch(`https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/dispatches`, {
     method: "POST",
     headers: {
@@ -15,7 +14,7 @@ async function dispatch(env, reply, wait) {
       "User-Agent": "svitlo-worker",
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ ref: "main", inputs: { reply: reply ? "1" : "0", wait: wait ? String(wait) : "" } }),
+    body: JSON.stringify({ ref: "main", inputs: { reply: reply ? "1" : "0", wait: wait ? String(wait) : "", chat: chat ? String(chat) : "", name: name || "" } }),
   });
   return r.status;
 }
@@ -62,17 +61,19 @@ export default {
       const u = await request.json();
       const m = u && u.message;
       const fresh = m && Date.now() / 1000 - m.date < 90;
-      if (m && m.chat && m.chat.id === CHAT_ID && fresh && u.update_id > lastUpdate) {
+      if (m && m.chat && m.chat.type === "private" && fresh && u.update_id > lastUpdate) {
         lastUpdate = u.update_id;
-        if (Date.now() - lastWake > 45000) {
-          lastWake = Date.now();
+        const chat = m.chat.id;
+        const name = [m.chat.first_name, m.chat.last_name].filter(Boolean).join(" ").slice(0, 60);
+        if (Date.now() - (lastWake[chat] || 0) > 45000) {
+          lastWake[chat] = Date.now();
           ctx.waitUntil((async () => {
             const w = await tg(env, "sendMessage", {
-              chat_id: CHAT_ID, disable_notification: true, text: "⏳ Обновляю, пришлю через ~1 мин" });
+              chat_id: chat, disable_notification: true, text: "⏳ Обновляю, пришлю через ~1 мин" });
             const wid = w && w.result && w.result.message_id;
-            const st = await dispatch(env, true, wid);
+            const st = await dispatch(env, true, wid, chat, name);
             if (st !== 204 && wid) {
-              await tg(env, "editMessageText", { chat_id: CHAT_ID, message_id: wid,
+              await tg(env, "editMessageText", { chat_id: chat, message_id: wid,
                 text: `⚠️ Не удалось разбудить бота (GitHub ${st})` });
             }
           })());

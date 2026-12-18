@@ -1,4 +1,4 @@
-# Svitlo Bot v1.9 | DTEK Odesa outage notifier for Telegram | runs on GitHub Actions
+# Svitlo Bot v2.0 | DTEK Odesa outage notifier for Telegram | runs on GitHub Actions
 import hashlib
 import json
 import os
@@ -27,6 +27,8 @@ GROUP_OVERRIDE = os.environ.get("GROUP", "").strip()
 CHAT_ENV = os.environ.get("TG_CHAT_ID", "").strip()
 REPLY = os.environ.get("REPLY", "").strip() == "1"
 WAIT_MSG = os.environ.get("WAIT_MSG", "").strip()
+REQ_CHAT = os.environ.get("REQ_CHAT", "").strip()
+REQ_NAME = os.environ.get("REQ_NAME", "").strip()
 
 SLOT_MAP = {
     "yes": ("on", "on"), "no": ("off", "off"),
@@ -98,16 +100,30 @@ def tg_files(method, fields, files):
 STATE = {}
 
 
+def sub(chat):
+    return STATE.setdefault("subs", {}).setdefault(str(chat), {})
+
+
+def all_chats():
+    return [int(k) for k in STATE.get("subs", {})]
+
+
 def cleanup(chat, mid):
-    floor = STATE.get("clean_from", max(1, mid - 300))
-    keep = {STATE.get("pin_id")}
+    sb = sub(chat)
+    floor = sb.get("clean_from", max(1, mid - 300))
+    keep = {sb.get("pin_id")}
     ids = [i for i in range(floor, mid) if i not in keep]
     for k in range(0, len(ids), 100):
         tg("deleteMessages", chat_id=chat, message_ids=ids[k:k + 100])
-    STATE["clean_from"] = mid
+    sb["clean_from"] = mid
 
 
 def send_photo(chat, png, caption, silent=False, clean=True):
+    if isinstance(chat, (list, tuple)):
+        mid = None
+        for ch in chat:
+            mid = send_photo(ch, png, caption, silent, clean) or mid
+        return mid
     r = tg_files("sendPhoto", {"chat_id": chat, "caption": caption, "parse_mode": "HTML",
                                "disable_notification": "true" if silent else "false"},
                  {"photo": ("svitlo.png", png)})
@@ -121,6 +137,11 @@ def send_photo(chat, png, caption, silent=False, clean=True):
 
 
 def send(chat, text, silent=False, clean=True):
+    if isinstance(chat, (list, tuple)):
+        mid = None
+        for ch in chat:
+            mid = send(ch, text, silent, clean) or mid
+        return mid
     r = tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
            disable_web_page_preview=True, disable_notification=silent)
     if not r.get("ok"):
@@ -153,6 +174,11 @@ def ensure_pinned(chat, pid):
 
 
 def update_pinned(state, chat, c):
+    if isinstance(chat, (list, tuple)):
+        for ch in chat:
+            update_pinned(state, ch, c)
+        return
+    state = sub(chat)
     pid = state.get("pin_id")
     png = safe_render(c)
     if png is None:
@@ -785,8 +811,12 @@ def render_png(c):
 
 
 def safe_render(c):
+    key = c.now.isoformat()
+    if getattr(c, "_png_key", None) == key:
+        return c._png
     try:
-        return render_png(c)
+        c._png, c._png_key = render_png(c), key
+        return c._png
     except Exception as e:
         log(f"render failed: {type(e).__name__}: {e}")
         return None
@@ -1026,11 +1056,22 @@ def main():
         save_state(state)
         return
     msgs = [m for m in msgs if m["chat"]["id"] == chat]
+    if "subs" not in state:
+        state["subs"] = {str(chat): {k: state.pop(k) for k in ("pin_id", "pin_kind", "clean_from") if k in state}}
+    sub(chat)
+    req = int(REQ_CHAT) if REQ_CHAT.lstrip("-").isdigit() else chat
+    welcome = ("👋 Бот подключён. Буду предупреждать за 30 и 15 минут до отключения и до включения, "
+               "писать об изменениях графика и аварийных отключениях. "
+               "Актуальный статус — в закреплённом сообщении. Напиши мне что угодно — пришлю свежий статус.")
     if not state.get("welcomed"):
-        send(chat, "👋 Бот подключён. Буду предупреждать за 30 и 15 минут до отключения и до включения, "
-                   "писать об изменениях графика и аварийных отключениях. "
-                   "Актуальный статус — в закреплённом сообщении. Напиши мне что угодно — пришлю свежий статус.")
+        send(chat, welcome)
         state["welcomed"] = True
+    new_sub = str(req) not in state["subs"]
+    if new_sub:
+        sub(req)["name"] = REQ_NAME[:60]
+        send(req, welcome)
+        send(chat, f"👤 Новый подписчик бота: <b>{escape(REQ_NAME or str(req))}</b>", clean=False)
+    everyone = all_chats()
 
     month = now().strftime("%Y-%m")
     if state.get("keepalive") != month:
@@ -1053,10 +1094,9 @@ def main():
         if state["fails"] == FAIL_ALERT_AFTER:
             send(chat, f"⚠️ Не могу получить данные с сайта ДТЕК уже ~{FAIL_ALERT_AFTER * 10} мин.\n<code>{escape(err)}</code>")
         if WAIT_MSG.isdigit():
-            tg("deleteMessage", chat_id=chat, message_id=int(WAIT_MSG))
-        for _ in (msgs or ([1] if REPLY else [])):
-            send(chat, "⚠️ Сейчас сайт ДТЕК не отвечает, попробую на следующей проверке.")
-            break
+            tg("deleteMessage", chat_id=req, message_id=int(WAIT_MSG))
+        if msgs or REPLY:
+            send(req if REPLY else chat, "⚠️ Сейчас сайт ДТЕК не отвечает, попробую на следующей проверке.")
         save_state(state)
         return
 
@@ -1068,17 +1108,19 @@ def main():
     c = make_ctx(data, state)
     log(f"ok: group={c.group or '?'} days={len(c.days)} offs={len(c.offs)} event={'yes' if c.event else 'no'}")
     check_group(c, state, chat)
-    check_event(c, state, chat)
-    check_early(c, state, chat)
-    check_banner(c, state, chat)
-    check_schedule_change(c, state, chat)
+    check_event(c, state, everyone)
+    check_early(c, state, everyone)
+    check_banner(c, state, everyone)
+    check_schedule_change(c, state, everyone)
     update_stats(c, state)
-    do_warnings(c, state, chat)
-    update_pinned(state, chat, c)
-    if msgs or REPLY:
+    do_warnings(c, state, everyone)
+    update_pinned(state, everyone, c)
+    if REPLY and not new_sub:
+        send_status(req, c)
+    elif msgs:
         send_status(chat, c)
     if WAIT_MSG.isdigit():
-        tg("deleteMessage", chat_id=chat, message_id=int(WAIT_MSG))
+        tg("deleteMessage", chat_id=req, message_id=int(WAIT_MSG))
     save_state(state)
 
     deadline = time.time() + WAIT_MAX_SEC
@@ -1091,9 +1133,9 @@ def main():
             break
         log(f"waiting {int(wait)}s for exact warning")
         time.sleep(wait + 3)
-        do_warnings(c, state, chat)
+        do_warnings(c, state, everyone)
         c.now = now()
-        update_pinned(state, chat, c)
+        update_pinned(state, everyone, c)
         save_state(state)
 
 

@@ -11,6 +11,10 @@ on:
         default: ""
       debug:
         default: "0"
+      chat:
+        default: ""
+      name:
+        default: ""
 
 permissions:
   contents: write
@@ -52,6 +56,8 @@ jobs:
           REPLY: ${{ inputs.reply }}
           WAIT_MSG: ${{ inputs.wait }}
           DEBUG_HOUSES: ${{ inputs.debug }}
+          REQ_CHAT: ${{ inputs.chat }}
+          REQ_NAME: ${{ inputs.name }}
         run: python svitlo.py
 
       - name: Save state
