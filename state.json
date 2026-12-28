@@ -24,16 +24,17 @@
  "keepalive": "2026-12",
  "seen_off": "2026-12-24T15:30:00+02:00",
  "sent": [
+  "off|2026-12-28T16:00:00+02:00|15",
   "off|2026-12-28T16:00:00+02:00|30"
  ],
  "subs": {
   "741998828": {
-   "clean_from": 864,
+   "clean_from": 866,
    "pin_id": 131,
    "pin_kind": "photo"
   },
   "826533083": {
-   "clean_from": 865,
+   "clean_from": 867,
    "name": "Галина Рябонеконева",
    "pin_id": 748,
    "pin_kind": "photo"
