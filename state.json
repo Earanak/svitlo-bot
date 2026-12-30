@@ -21,7 +21,7 @@
   "key": "2026-12-29T17:30:00+02:00|2",
   "started": true
  },
- "fails": 36,
+ "fails": 37,
  "grp_note": "3.2|3.2",
  "hist": [
   [
@@ -75,7 +75,7 @@
  ],
  "subs": {
   "741998828": {
-   "clean_from": 898,
+   "clean_from": 901,
    "pin_id": 131,
    "pin_kind": "photo"
   },
