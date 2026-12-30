@@ -50,6 +50,7 @@ jobs:
       - name: Run bot
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           ADDRESS: ${{ secrets.ADDRESS }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           GROUP: ${{ vars.GROUP }}

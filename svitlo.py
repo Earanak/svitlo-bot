@@ -1,4 +1,4 @@
-# Svitlo Bot v2.0 | DTEK Odesa outage notifier for Telegram | runs on GitHub Actions
+# Svitlo Bot v2.1 | DTEK Odesa outage notifier for Telegram | runs on GitHub Actions
 import hashlib
 import json
 import os
@@ -18,6 +18,12 @@ STATE_FILE = "state.json"
 WARN_MINUTES = [30, 15]
 WAIT_MAX_SEC = 9 * 60
 FAIL_ALERT_AFTER = 3
+FEED_BRANCH = "feed"
+FEED_FILE = "feed.json"
+FEED_MAX_AGE_MIN = 35
+MIRROR_MAX_AGE_MIN = 60
+STALE_MARK_MIN = 40
+MIRROR = "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 
@@ -301,6 +307,10 @@ class AddrError(Exception):
     pass
 
 
+class Blocked(Exception):
+    pass
+
+
 # ---------------- DTEK scraping ----------------
 
 JS_POST = """async ([ajax, csrf, fields]) => {
@@ -347,7 +357,9 @@ def fetch_dtek(city_q, street_q, house_q):
                                           viewport={"width": 1366, "height": 900})
                 try:
                     page = ctx.new_page()
-                    page.goto(DTEK_URL, wait_until="domcontentloaded", timeout=60000)
+                    resp0 = page.goto(DTEK_URL, wait_until="domcontentloaded", timeout=60000)
+                    if resp0 and resp0.status == 403:
+                        raise Blocked("site refused this server (HTTP 403)")
                     page.wait_for_selector('meta[name="csrf-token"]', state="attached", timeout=30000)
                     page.wait_for_timeout(2500)
                     csrf = page.get_attribute('meta[name="csrf-token"]', "content")
@@ -404,7 +416,7 @@ def fetch_dtek(city_q, street_q, house_q):
                         fact = ds.get("fact")
                     return {"city": city, "street": street, "house_key": hk,
                             "house": house, "fact": fact or {}, "banner": banner}
-                except AddrError:
+                except (AddrError, Blocked):
                     raise
                 except Exception as e:
                     last = e
@@ -415,6 +427,75 @@ def fetch_dtek(city_q, street_q, house_q):
         finally:
             browser.close()
     raise RuntimeError(f"{type(last).__name__}: {str(last)[:200]}")
+
+
+# ---------------- data sources ----------------
+
+def http_get(url, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "svitlo-bot", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode("utf-8")
+
+
+def from_feed():
+    repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
+    if not repo:
+        return None
+    h = {"Accept": "application/vnd.github.raw+json"}
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    try:
+        d = json.loads(http_get(f"https://api.github.com/repos/{repo}/contents/{FEED_FILE}?ref={FEED_BRANCH}", h))
+    except urllib.error.HTTPError as e:
+        log(f"feed: HTTP {e.code}")
+        return None
+    at = datetime.fromisoformat(d["checked"]).astimezone(TZ)
+    age = (now() - at).total_seconds() / 60
+    if not -5 <= age <= FEED_MAX_AGE_MIN:
+        log(f"feed: too old ({int(age)} min)")
+        return None
+    return {"src": "pc", "at": at, "house": d.get("house") or {}, "fact": d.get("fact") or {},
+            "banner": d.get("banner") or ""}
+
+
+def from_mirror():
+    d = json.loads(http_get(MIRROR + "data/odesa.json"))
+    at = datetime.fromisoformat(d["lastUpdated"].replace("Z", "+00:00")).astimezone(TZ)
+    try:
+        m = re.search(r"images/odesa/\)\s*\|\s*(\d\d\.\d\d\.\d{4} \d\d:\d\d:\d\d)", http_get(MIRROR + "STATUS.md"))
+        if m:
+            at = max(at, datetime.strptime(m.group(1), "%d.%m.%Y %H:%M:%S").replace(tzinfo=TZ))
+    except Exception as e:
+        log(f"mirror status: {type(e).__name__}")
+    age = (now() - at).total_seconds() / 60
+    if age > MIRROR_MAX_AGE_MIN:
+        log(f"mirror: too old ({int(age)} min)")
+        return None
+    return {"src": "mirror", "at": at, "house": None, "fact": d.get("fact") or {},
+            "banner": (d.get("attention") or {}).get("text") or ""}
+
+
+def from_site(parts):
+    d = fetch_dtek(*parts)
+    d.update(src="site", at=now())
+    return d
+
+
+def get_data(parts):
+    errs = []
+    for name, fn in (("pc", from_feed), ("site", lambda: from_site(parts)), ("mirror", from_mirror)):
+        try:
+            d = fn()
+        except AddrError:
+            raise
+        except Exception as e:
+            log(f"{name} failed: {type(e).__name__}: {str(e)[:200]}")
+            errs.append(f"{name}: {type(e).__name__}")
+            continue
+        if d:
+            return d
+        errs.append(f"{name}: no fresh data")
+    raise RuntimeError("; ".join(errs))
 
 
 # ---------------- schedule logic ----------------
@@ -537,7 +618,31 @@ def is_schedule_event(ev, offs):
 
 
 class Ctx:
-    pass
+    stale = False
+    partial = False
+    event = None
+    early = None
+    banner = ""
+
+
+def saved_days(state):
+    out = {}
+    for iso, txt in (state.get("days") or {}).items():
+        if len(txt) == 48:
+            out[datetime.fromisoformat(iso).date()] = [CHR_SLOT.get(ch, "on") for ch in txt]
+    return out
+
+
+def saved_event(state):
+    old = state.get("event")
+    if not old:
+        return None
+    s, typ = old["key"].split("|")
+    s, e = datetime.fromisoformat(s), datetime.fromisoformat(old["end"])
+    if e <= now():
+        return None
+    return {"start": s, "end": e, "type": typ,
+            "desc": "Плановые ремонтные работы" if typ == "1" else "Аварийное отключение"}
 
 
 def make_ctx(data, state=None):
@@ -545,33 +650,53 @@ def make_ctx(data, state=None):
     c = Ctx()
     c.now = now()
     c.today = c.now.date()
-    h = data["house"]
+    c.stale = data is None
+    h = None if c.stale else data["house"]
+    c.partial = h is None
+    h = h or {}
     c.site_groups = [norm_group(g) for g in (h.get("sub_type_reason") or []) if norm_group(g)]
     c.group = norm_group(GROUP_OVERRIDE) if GROUP_OVERRIDE else (c.site_groups[0] if c.site_groups else "")
-    c.fact = data["fact"] or {}
-    c.days = build_days(c.fact, c.group) if c.group else {}
+    c.group = c.group or state.get("days_group", "")
+    if c.stale:
+        c.at = datetime.fromisoformat(state["ok_at"]) if state.get("ok_at") else None
+        c.days = saved_days(state)
+    else:
+        c.at = data["at"]
+        c.days = build_days(data["fact"], c.group) if c.group else {}
+        c.banner = data["banner"]
     c.days = {d: v for d, v in c.days.items() if d >= c.today - timedelta(days=1)}
     c.offs = intervals(c.days, "off")
     c.maybes = intervals(c.days, "maybe")
-    raw = house_event(h)
-    if raw and raw["end"] <= c.now:
-        raw = None
-    c.event = raw if raw and not is_schedule_event(raw, c.offs) else None
-    house_active = bool(raw and raw["start"] <= c.now and not c.event)
-    c.early = None
-    cur = next(((s, e) for s, e in c.offs if s <= c.now < e), None)
-    if cur:
-        key = cur[0].isoformat()
-        if house_active:
-            state["seen_off"] = key
-        elif state.get("seen_off") == key and (c.now - cur[0]) > timedelta(minutes=5):
-            c.early = cur
-            c.offs = [(s, c.now) if (s, e) == cur else (s, e) for s, e in c.offs]
+    if c.partial:
+        # no address data in this source: keep the known event, never guess about "early" power
+        c.event = saved_event(state)
+    else:
+        raw = house_event(h)
+        if raw and raw["end"] <= c.now:
+            raw = None
+        c.event = raw if raw and not is_schedule_event(raw, c.offs) else None
+        house_active = bool(raw and raw["start"] <= c.now and not c.event)
+        cur = next(((s, e) for s, e in c.offs if s <= c.now < e), None)
+        if cur:
+            key = cur[0].isoformat()
+            if house_active:
+                state["seen_off"] = key
+            elif state.get("seen_off") == key and (c.now - cur[0]) > timedelta(minutes=5):
+                c.early = cur
+                c.offs = [(s, c.now) if (s, e) == cur else (s, e) for s, e in c.offs]
     if c.event:
         c.offs = merge_ivs(c.offs + [(c.event["start"], c.event["end"])])
-    c.banner = data["banner"]
-    c.addr = f"{data['street']}, {data['house_key']}"
     return c
+
+
+def is_old(c):
+    return c.at is None or c.now - c.at > timedelta(minutes=STALE_MARK_MIN)
+
+
+def at_txt(c):
+    if c.at is None:
+        return "неизвестно"
+    return ("" if c.at.date() == c.today else day_word(c.at.date(), c.today) + " ") + hm(c.at)
 
 
 def merge_ivs(ivs):
@@ -656,7 +781,7 @@ def status_text(c):
         L.append("")
         L += day_block(c, d)
     L.append("")
-    L.append(f"<i>🕒 {c.now:%H:%M} · гр. {escape(c.group) or '?'}</i>")
+    L.append(f"<i>🕒 {at_txt(c) if is_old(c) else hm(c.now)} · гр. {escape(c.group) or '?'}</i>")
     return "\n".join(L)
 
 
@@ -691,6 +816,8 @@ def headline(c):
     cur = next(((s, e) for s, e in c.offs if s <= c.now < e), None)
     nxt = next(((s, e) for s, e in c.offs if s > c.now), None)
     nxt_txt = ""
+    if c.stale and c.today not in c.days and not cur:
+        return "Нет свежих данных", f"Сайт ДТЕК не отвечает, последние данные: {at_txt(c)}", C_ORANGE, "⚠️"
     if nxt:
         nxt_txt = ("" if nxt[0].date() == c.today else day_word(nxt[0].date(), c.today) + " ") + fmt_iv(*nxt)
     if ev and ev["start"] <= c.now:
@@ -717,7 +844,7 @@ def caption_text(c):
         L.append(escape(sub))
     if c.event and c.event["start"] > c.now:
         L.append(f"🛠 Работы: {dm(c.event['start'])} {fmt_iv(c.event['start'], c.event['end'])}")
-    L.append(f"<i>🕒 {c.now:%H:%M} · гр. {escape(c.group) or '?'}</i>")
+    L.append(f"<i>🕒 {at_txt(c) if is_old(c) else hm(c.now)} · гр. {escape(c.group) or '?'}</i>")
     return "\n".join(L)
 
 
@@ -729,9 +856,10 @@ def render_png(c):
     im = Image.new("RGB", (W, H), C_BG)
     d = ImageDraw.Draw(im)
     h, sub, col, _ = headline(c)
-    t1, t2 = f"обновлено {c.now:%H:%M}", f"группа {c.group or '?'}"
+    old = is_old(c)
+    t1, t2 = (f"данные: {at_txt(c)}" if old else f"обновлено {c.now:%H:%M}"), f"группа {c.group or '?'}"
     fw = max(d.textlength(t1, font=font(26)), d.textlength(t2, font=font(26)))
-    d.text((W - 40, 30), t1, font=font(26), fill=C_DIM, anchor="ra")
+    d.text((W - 40, 30), t1, font=font(26), fill=C_ORANGE if old else C_DIM, anchor="ra")
     d.text((W - 40, 64), t2, font=font(26), fill=C_DIM, anchor="ra")
     hs = 52
     while hs > 30 and d.textlength(h, font=font(hs, True)) > W - 80 - fw - 40:
@@ -749,7 +877,7 @@ def render_png(c):
         y0, y1 = y + 62, y + 122
         if day not in c.days:
             d.rounded_rectangle((L, y0, R, y1), 12, fill=C_GRAY)
-            d.text(((L + R) / 2, (y0 + y1) / 2), "график ещё не опубликован", font=font(30), fill=C_TXT, anchor="mm")
+            d.text(((L + R) / 2, (y0 + y1) / 2), "нет данных" if c.stale and day == c.today else "график ещё не опубликован", font=font(30), fill=C_TXT, anchor="mm")
             continue
         bar = Image.new("RGB", (R - L, y1 - y0), C_GREEN)
         bd = ImageDraw.Draw(bar)
@@ -913,7 +1041,7 @@ def is_off_now(c):
     return any(s <= c.now < e for s, e in c.offs)
 
 
-def update_stats(c, state):
+def update_stats(c, state, gap=False):
     day_ago = c.now - timedelta(hours=24)
     chg = [t for t in state.get("chg", []) if datetime.fromisoformat(t) > c.now - timedelta(hours=48)]
     state["chg"] = chg
@@ -921,6 +1049,8 @@ def update_stats(c, state):
     cnt = sum(1 for t in chg if datetime.fromisoformat(t) > day_ago)
 
     hist = state.get("hist")
+    if hist and gap:
+        hist = [[c.now.isoformat(), int(is_off_now(c))]]
     if not hist:
         hist, t, prev = [], day_start(c.today), None
         while t < c.now:
@@ -998,6 +1128,8 @@ def check_event(c, state, chat):
 
 
 def check_banner(c, state, chat):
+    if c.partial and (state.get("banner") or not banner_relevant(c.banner)):
+        return
     rel = banner_relevant(c.banner)
     h = hashlib.md5(c.banner.encode()).hexdigest() if rel else ""
     if rel and state.get("banner") != h:
@@ -1078,7 +1210,7 @@ def main():
         state["keepalive"] = month
 
     try:
-        data = fetch_dtek(*parts)
+        data = get_data(parts)
     except AddrError as e:
         msg = str(e)
         if state.get("addr_err") != msg or msgs or REPLY:
@@ -1088,31 +1220,38 @@ def main():
         save_state(state)
         return
     except Exception as e:
+        data = None
         state["fails"] = state.get("fails", 0) + 1
-        err = f"{type(e).__name__}: {str(e)[:200]}"
-        log(f"DTEK fetch failed ({state['fails']}): {err}")
+        log(f"no data ({state['fails']}): {str(e)[:300]}")
         if state["fails"] == FAIL_ALERT_AFTER:
-            send(chat, f"⚠️ Не могу получить данные с сайта ДТЕК уже ~{FAIL_ALERT_AFTER * 10} мин.\n<code>{escape(err)}</code>")
-        if WAIT_MSG.isdigit():
-            tg("deleteMessage", chat_id=req, message_id=int(WAIT_MSG))
-        if msgs or REPLY:
-            send(req if REPLY else chat, "⚠️ Сейчас сайт ДТЕК не отвечает, попробую на следующей проверке.")
-        save_state(state)
-        return
+            send(chat, f"⚠️ Уже ~{FAIL_ALERT_AFTER * 10} мин нет свежих данных ДТЕК: ни с ПК, ни с сайта, ни из запасного "
+                       f"источника. Напоминаю по последнему известному графику.")
 
-    state.pop("addr_err", None)
-    if state.get("fails", 0) >= FAIL_ALERT_AFTER:
-        send(chat, "✅ Связь с сайтом ДТЕК восстановлена", silent=True)
-    state["fails"] = 0
+    if data:
+        state.pop("addr_err", None)
+        if state.get("fails", 0) >= FAIL_ALERT_AFTER:
+            send(chat, "✅ Данные ДТЕК снова поступают", silent=True)
+        state["fails"] = 0
+        last_ok = datetime.fromisoformat(state["ok_at"]) if state.get("ok_at") else None
+        if data["src"] == "mirror" and last_ok and data["at"] < last_ok:
+            log("mirror is older than the known data, keeping what we have")
+            data = None
 
     c = make_ctx(data, state)
-    log(f"ok: group={c.group or '?'} days={len(c.days)} offs={len(c.offs)} event={'yes' if c.event else 'no'}")
-    check_group(c, state, chat)
-    check_event(c, state, everyone)
-    check_early(c, state, everyone)
-    check_banner(c, state, everyone)
-    check_schedule_change(c, state, everyone)
-    update_stats(c, state)
+    log(f"{data['src'] if data else 'saved'}: group={c.group or '?'} days={len(c.days)} offs={len(c.offs)} "
+        f"event={'yes' if c.event else 'no'} data from {at_txt(c)}")
+    if data:
+        gap = last_ok is None or data["at"] - last_ok > timedelta(minutes=STALE_MARK_MIN)
+        if not c.partial:
+            check_group(c, state, chat)
+            check_event(c, state, everyone)
+            check_early(c, state, everyone)
+        check_banner(c, state, everyone)
+        check_schedule_change(c, state, everyone)
+        update_stats(c, state, gap)
+        state["ok_at"], state["src"] = data["at"].isoformat(timespec="seconds"), data["src"]
+    elif not is_old(c):
+        update_stats(c, state)
     do_warnings(c, state, everyone)
     update_pinned(state, everyone, c)
     if REPLY and not new_sub:
