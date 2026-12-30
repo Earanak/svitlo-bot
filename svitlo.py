@@ -1,4 +1,4 @@
-# Svitlo Bot v2.1 | DTEK Odesa outage notifier for Telegram | runs on GitHub Actions
+# Svitlo Bot v2.1.1 | DTEK Odesa outage notifier for Telegram | runs on GitHub Actions
 import hashlib
 import json
 import os
@@ -471,8 +471,8 @@ def from_mirror():
     if age > MIRROR_MAX_AGE_MIN:
         log(f"mirror: too old ({int(age)} min)")
         return None
-    return {"src": "mirror", "at": at, "house": None, "fact": d.get("fact") or {},
-            "banner": (d.get("attention") or {}).get("text") or ""}
+    # its "attention" text is written by that project, not by DTEK: never forward it
+    return {"src": "mirror", "at": at, "house": None, "fact": d.get("fact") or {}, "banner": ""}
 
 
 def from_site(parts):
@@ -1128,7 +1128,7 @@ def check_event(c, state, chat):
 
 
 def check_banner(c, state, chat):
-    if c.partial and (state.get("banner") or not banner_relevant(c.banner)):
+    if c.partial:
         return
     rel = banner_relevant(c.banner)
     h = hashlib.md5(c.banner.encode()).hexdigest() if rel else ""
