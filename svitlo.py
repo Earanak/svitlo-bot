@@ -1,4 +1,4 @@
-# Svitlo Bot v2.1.2 | DTEK Odesa outage notifier for Telegram | runs on GitHub Actions
+# Svitlo Bot v2.2 | DTEK Odesa outage notifier for Telegram | runs on GitHub Actions
 import hashlib
 import json
 import os
@@ -689,6 +689,10 @@ def make_ctx(data, state=None):
     return c
 
 
+def unknown_now(c):
+    return c.today not in c.days and not is_off_now(c)
+
+
 def is_old(c):
     return c.at is None or c.now - c.at > timedelta(minutes=STALE_MARK_MIN)
 
@@ -770,6 +774,8 @@ def status_text(c):
         L.append(f"🚨 <b>Нет света до ~{fmt_end(c.now, ev['end'])}</b> (авария)")
     elif cur:
         L.append(f"⛔ <b>Нет света до {fmt_end(cur[0], cur[1])}</b>")
+    elif unknown_now(c):
+        L.append("⚠️ <b>Нет свежих данных</b>" if is_old(c) else "⚠️ <b>Графика на сегодня нет</b>")
     elif nxt:
         when = "" if nxt[0].date() == c.today else day_word(nxt[0].date(), c.today) + " "
         L.append(f"✅ <b>Свет есть до {when}{hm(nxt[0])}</b>")
@@ -816,8 +822,6 @@ def headline(c):
     cur = next(((s, e) for s, e in c.offs if s <= c.now < e), None)
     nxt = next(((s, e) for s, e in c.offs if s > c.now), None)
     nxt_txt = ""
-    if c.stale and c.today not in c.days and not cur:
-        return "Нет свежих данных", f"Сайт ДТЕК не отвечает, последние данные: {at_txt(c)}", C_ORANGE, "⚠️"
     if nxt:
         nxt_txt = ("" if nxt[0].date() == c.today else day_word(nxt[0].date(), c.today) + " ") + fmt_iv(*nxt)
     if ev and ev["start"] <= c.now:
@@ -830,6 +834,11 @@ def headline(c):
         if end_unknown(c, cur[1]):
             return f"Нет света до {fmt_end(cur[0], cur[1])}", "Дальше график ещё не известен", C_RED, "⛔"
         return f"Нет света до {fmt_end(cur[0], cur[1])}", (f"Дальше: {nxt_txt}" if nxt else ""), C_RED, "⛔"
+    if unknown_now(c):
+        tail = f" · отключение {nxt_txt}" if nxt else ""
+        if is_old(c):
+            return "Нет свежих данных", f"Последние данные: {at_txt(c)}{tail}", C_ORANGE, "⚠️"
+        return "Графика на сегодня нет", (f"Отключение: {nxt_txt}" if nxt else "ДТЕК его пока не опубликовал"), C_ORANGE, "⚠️"
     pre = "Дали раньше графика · " if c.early else ""
     if nxt:
         when = "" if nxt[0].date() == c.today else day_word(nxt[0].date(), c.today) + " "
@@ -877,7 +886,7 @@ def render_png(c):
         y0, y1 = y + 62, y + 122
         if day not in c.days:
             d.rounded_rectangle((L, y0, R, y1), 12, fill=C_GRAY)
-            d.text(((L + R) / 2, (y0 + y1) / 2), "нет данных" if c.stale and day == c.today else "график ещё не опубликован", font=font(30), fill=C_TXT, anchor="mm")
+            d.text(((L + R) / 2, (y0 + y1) / 2), "нет данных" if is_old(c) and day == c.today else "график ещё не опубликован", font=font(30), fill=C_TXT, anchor="mm")
             continue
         bar = Image.new("RGB", (R - L, y1 - y0), C_GREEN)
         bd = ImageDraw.Draw(bar)
@@ -925,6 +934,9 @@ def render_png(c):
             t = "За сутки график не менялся"
         d.text((40, y), t, font=font(24), fill=C_DIM)
         y += 38
+        if st["off"] + st["on"] < 60:
+            st = None
+    if st:
         lab = "За сутки:" if st["full"] else f"С {hm(st['start'])}:"
         d.text((40, y), lab, font=font(24), fill=C_DIM)
         x0 = 40 + d.textlength(lab, font=font(24)) + 18
@@ -1041,6 +1053,10 @@ def is_off_now(c):
     return any(s <= c.now < e for s, e in c.offs)
 
 
+def off_state(c):
+    return None if unknown_now(c) else int(is_off_now(c))
+
+
 def update_stats(c, state, gap=False):
     day_ago = c.now - timedelta(hours=24)
     chg = [t for t in state.get("chg", []) if datetime.fromisoformat(t) > c.now - timedelta(hours=48)]
@@ -1050,7 +1066,7 @@ def update_stats(c, state, gap=False):
 
     hist = state.get("hist")
     if hist and gap:
-        hist = [[c.now.isoformat(), int(is_off_now(c))]]
+        hist = [[c.now.isoformat(), off_state(c)]]
     if not hist:
         hist, t, prev = [], day_start(c.today), None
         while t < c.now:
@@ -1059,7 +1075,7 @@ def update_stats(c, state, gap=False):
                 hist.append([t.isoformat(), int(off)])
                 prev = off
             t += timedelta(minutes=30)
-    off_now = int(is_off_now(c))
+    off_now = off_state(c)
     if hist[-1][1] != off_now:
         t = c.now
         if off_now:
@@ -1079,7 +1095,7 @@ def update_stats(c, state, gap=False):
         if b > a:
             if v:
                 off_sec += (b - a).total_seconds()
-            else:
+            elif v == 0:
                 on_sec += (b - a).total_seconds()
     c.stats = {"last": last, "cnt": cnt, "off": off_sec, "on": on_sec, "full": start <= day_ago + timedelta(minutes=1), "start": start}
 
